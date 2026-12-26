@@ -94,7 +94,6 @@ def make_segments(duration, silences):
 
     return segments
 
-
 def edit_video(input_path, output_path):
     duration, silences = detect_silence(input_path)
     segments = make_segments(duration, silences)
@@ -107,23 +106,11 @@ def edit_video(input_path, output_path):
     for i, (start, end) in enumerate(segments):
         filters_list.append(
             f"[0:v:0]trim=start={start}:end={end},"
-            f"setpts=PTS-STARTPTS,fps=30,split=2[bgraw{i}][fgraw{i}]"
-        )
-
-        filters_list.append(
-            f"[bgraw{i}]"
-            f"scale=1080:1920:force_original_aspect_ratio=increase,"
-            f"crop=1080:1920,boxblur=20:10[bg{i}]"
-        )
-
-        filters_list.append(
-            f"[fgraw{i}]"
-            f"scale=1080:1920:force_original_aspect_ratio=decrease[fg{i}]"
-        )
-
-        filters_list.append(
-            f"[bg{i}][fg{i}]"
-            f"overlay=(W-w)/2:(H-h)/2,setsar=1[v{i}]"
+            f"setpts=PTS-STARTPTS,"
+            f"fps=30,"
+            f"scale=1080:1920:force_original_aspect_ratio=decrease,"
+            f"pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black,"
+            f"setsar=1[v{i}]"
         )
 
         filters_list.append(
@@ -159,77 +146,3 @@ def edit_video(input_path, output_path):
     if result.returncode != 0 or not os.path.exists(output_path):
         logging.error("FFmpeg: %s", result.stderr[-3000:])
         raise RuntimeError("Ошибка монтажа")
-
-
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "Привет! Я ATF AI VIDEO EDITOR 🎬\n\n"
-        "Отправь видео — подготовлю вертикальную версию 9:16."
-    )
-
-
-async def process_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    message = update.message
-    status = await message.reply_text("⏳ Получил видео. Начинаю монтаж...")
-
-    with tempfile.TemporaryDirectory() as temp_dir:
-        input_path = os.path.join(temp_dir, "input.mp4")
-        output_path = os.path.join(temp_dir, "edited.mp4")
-
-        try:
-            video = message.video or message.document
-
-            if not video:
-                await status.edit_text("Не удалось прочитать видео.")
-                return
-
-            file = await context.bot.get_file(video.file_id)
-            await file.download_to_drive(input_path)
-
-            await status.edit_text(
-                "🎬 Создаю вертикальный формат 9:16..."
-            )
-
-            edit_video(input_path, output_path)
-
-            await status.edit_text("📤 Отправляю готовое видео...")
-
-            with open(output_path, "rb") as edited:
-                await message.reply_video(
-                    video=edited,
-                    caption="Готово! 🎬 ATF — формат 9:16"
-                )
-
-            await status.delete()
-
-        except subprocess.TimeoutExpired:
-            await status.edit_text(
-                "Видео слишком долго обрабатывается. Попробуй короткий ролик."
-            )
-
-        except Exception:
-            logging.exception("Video processing error")
-            await status.edit_text(
-                "Ошибка обработки. Проверь видео или попробуй другое."
-            )
-
-
-def main():
-    if not TOKEN:
-        raise RuntimeError("BOT_TOKEN is not set")
-
-    app = Application.builder().token(TOKEN).build()
-
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(
-        MessageHandler(
-            filters.VIDEO | filters.Document.VIDEO,
-            process_video
-        )
-    )
-
-    app.run_polling()
-
-
-if __name__ == "__main__":
-    main()
