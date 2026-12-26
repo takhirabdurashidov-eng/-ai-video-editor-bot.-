@@ -1,5 +1,4 @@
 
-
 import os
 import re
 import subprocess
@@ -32,45 +31,46 @@ def run_ffmpeg(command):
 
 
 def detect_silence(input_path):
-    command = [
+    result = run_ffmpeg([
         FFMPEG, "-i", input_path,
         "-af", "silencedetect=noise=-40dB:d=1.0",
         "-f", "null", "-"
-    ]
+    ])
 
-    result = run_ffmpeg(command)
     log = result.stderr
 
-    duration_match = re.search(
+    match = re.search(
         r"Duration:\s*(\d+):(\d+):([\d.]+)", log
     )
 
-    if not duration_match:
+    if not match:
         raise RuntimeError("Не удалось определить длительность видео")
 
-    hours, minutes, seconds = duration_match.groups()
-    duration = int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+    h, m, s = match.groups()
+    duration = int(h) * 3600 + int(m) * 60 + float(s)
 
     if "Audio:" not in log:
-        return duration, [], False
+        return duration, []
 
     silences = []
     silence_start = None
 
-    pattern = r"silence_start:\s*([\d.]+)|silence_end:\s*([\d.]+)"
-
-    for match in re.finditer(pattern, log):
-        if match.group(1) is not None:
-            silence_start = float(match.group(1))
-        elif match.group(2) is not None and silence_start is not None:
-            silence_end = float(match.group(2))
-            silences.append((silence_start, silence_end))
+    for item in re.finditer(
+        r"silence_start:\s*([\d.]+)|silence_end:\s*([\d.]+)",
+        log
+    ):
+        if item.group(1):
+            silence_start = float(item.group(1))
+        elif item.group(2) and silence_start is not None:
+            silences.append(
+                (silence_start, float(item.group(2)))
+            )
             silence_start = None
 
     if silence_start is not None:
         silences.append((silence_start, duration))
 
-    return duration, silences, True
+    return duration, silences
 
 
 def make_segments(duration, silences):
@@ -96,98 +96,81 @@ def make_segments(duration, silences):
 
 
 def edit_video(input_path, output_path):
-    duration, silences, has_audio = detect_silence(input_path)
-
+    duration, silences = detect_silence(input_path)
     segments = make_segments(duration, silences)
 
     if not segments:
-        raise RuntimeError("Не удалось найти участки видео для сохранения")
+        raise RuntimeError("Нет подходящих участков видео")
 
-    if len(segments) == 1 and not silences:
-        # Если пауз нет, сохраняем исходный видеопоток без перекодирования.
-        command = [
-            FFMPEG, "-y", "-i", input_path,
-            "-map", "0:v:0", "-map", "0:a?",
-            "-c", "copy", "-movflags", "+faststart",
-            output_path
-        ]
-        result = run_ffmpeg(command)
+    filters_list = []
 
-    else:
-        filters = []
+    for i, (start, end) in enumerate(segments):
+        filters_list.append(
+            f"[0:v:0]trim=start={start}:end={end},"
+            f"setpts=PTS-STARTPTS,fps=30,split=2[bgraw{i}][fgraw{i}]"
+        )
 
-        for i, (start, end) in enumerate(segments):
-            filters.append(
-                f"[0:v:0]trim=start={start}:end={end},"
-                f"setpts=PTS-STARTPTS[v{i}]"
-            )
+        filters_list.append(
+            f"[bgraw{i}]"
+            f"scale=1080:1920:force_original_aspect_ratio=increase,"
+            f"crop=1080:1920,boxblur=20:10[bg{i}]"
+        )
 
-            if has_audio:
-                filters.append(
-                    f"[0:a:0]atrim=start={start}:end={end},"
-                    f"asetpts=PTS-STARTPTS[a{i}]"
-                )
+        filters_list.append(
+            f"[fgraw{i}]"
+            f"scale=1080:1920:force_original_aspect_ratio=decrease[fg{i}]"
+        )
 
-        if has_audio:
-            inputs = "".join(
-                f"[v{i}][a{i}]" for i in range(len(segments))
-            )
-            filters.append(
-                f"{inputs}concat=n={len(segments)}:v=1:a=1[outv][outa]"
-            )
-        else:
-            inputs = "".join(
-                f"[v{i}]" for i in range(len(segments))
-            )
-            filters.append(
-                f"{inputs}concat=n={len(segments)}:v=1:a=0[outv]"
-            )
+        filters_list.append(
+            f"[bg{i}][fg{i}]"
+            f"overlay=(W-w)/2:(H-h)/2,setsar=1[v{i}]"
+        )
 
-        command = [
-            FFMPEG, "-y", "-i", input_path,
-            "-filter_complex", ";".join(filters),
-            "-map", "[outv]",
-        ]
+        filters_list.append(
+            f"[0:a:0]atrim=start={start}:end={end},"
+            f"asetpts=PTS-STARTPTS[a{i}]"
+        )
 
-        if has_audio:
-            command += ["-map", "[outa]"]
+    inputs = "".join(
+        f"[v{i}][a{i}]" for i in range(len(segments))
+    )
 
-        command += [
-            "-c:v", "libx264",
-            "-preset", "fast",
-            "-crf", "18",
-            "-pix_fmt", "yuv420p",
-        ]
+    filters_list.append(
+        f"{inputs}concat=n={len(segments)}:v=1:a=1[outv][outa]"
+    )
 
-        if has_audio:
-            command += [
-                "-c:a", "aac",
-                "-b:a", "192k",
-            ]
+    command = [
+        FFMPEG, "-y", "-i", input_path,
+        "-filter_complex", ";".join(filters_list),
+        "-map", "[outv]",
+        "-map", "[outa]",
+        "-c:v", "libx264",
+        "-preset", "fast",
+        "-crf", "18",
+        "-pix_fmt", "yuv420p",
+        "-c:a", "aac",
+        "-b:a", "192k",
+        "-movflags", "+faststart",
+        output_path
+    ]
 
-        command += [
-            "-map_metadata", "0",
-            "-movflags", "+faststart",
-            output_path
-        ]
-
-        result = run_ffmpeg(command)
+    result = run_ffmpeg(command)
 
     if result.returncode != 0 or not os.path.exists(output_path):
-        logging.error("FFmpeg error: %s", result.stderr[-3000:])
-        raise RuntimeError("Ошибка обработки видео")
+        logging.error("FFmpeg: %s", result.stderr[-3000:])
+        raise RuntimeError("Ошибка монтажа")
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "Привет! Я AI VIDEO EDITOR 🎬\n"
-        "Отправь видео — попробую убрать длинные паузы."
+        "Привет! Я ATF AI VIDEO EDITOR 🎬\n\n"
+        "Отправь видео — подготовлю вертикальную версию 9:16."
     )
 
 
 async def process_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message = update.message
-    status = await message.reply_text("⏳ Получил видео. Обрабатываю...")
+    status = await message.reply_text("⏳ Получил видео. Начинаю монтаж...")
 
     with tempfile.TemporaryDirectory() as temp_dir:
         input_path = os.path.join(temp_dir, "input.mp4")
@@ -203,7 +186,9 @@ async def process_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
             file = await context.bot.get_file(video.file_id)
             await file.download_to_drive(input_path)
 
-            await status.edit_text("🎬 Анализирую паузы и монтирую...")
+            await status.edit_text(
+                "🎬 Создаю вертикальный формат 9:16..."
+            )
 
             edit_video(input_path, output_path)
 
@@ -212,20 +197,20 @@ async def process_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
             with open(output_path, "rb") as edited:
                 await message.reply_video(
                     video=edited,
-                    caption="Готово! 🎬 Видео обработано."
+                    caption="Готово! 🎬 ATF — формат 9:16"
                 )
 
             await status.delete()
 
         except subprocess.TimeoutExpired:
             await status.edit_text(
-                "Обработка заняла слишком много времени. Попробуй короткое видео."
+                "Видео слишком долго обрабатывается. Попробуй короткий ролик."
             )
 
         except Exception:
             logging.exception("Video processing error")
             await status.edit_text(
-                "Не удалось обработать видео. Попробуй другой ролик."
+                "Ошибка обработки. Проверь видео или попробуй другое."
             )
 
 
@@ -237,7 +222,10 @@ def main():
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(
-        MessageHandler(filters.VIDEO | filters.Document.VIDEO, process_video)
+        MessageHandler(
+            filters.VIDEO | filters.Document.VIDEO,
+            process_video
+        )
     )
 
     app.run_polling()
